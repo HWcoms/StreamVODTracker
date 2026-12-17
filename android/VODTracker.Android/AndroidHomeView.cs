@@ -818,7 +818,6 @@ internal sealed class AndroidHomeView : UserControl
                             if ((isFavoriteChange && _showFavoritesOnly) || (!isFavoriteChange && (_showFavoritesOnly || statusFilter.SelectedIndex != 0)))
                                 RefreshMediaList();
                         }));
-                    if (!string.IsNullOrWhiteSpace(media.OnlineUrl)) _ = StartChapterLoad(data.Channel.Platform, media.OnlineUrl, media.Title);
                 }
                 if (displayedCount < mediaItems.Length)
                 {
@@ -1097,6 +1096,11 @@ internal sealed class AndroidHomeView : UserControl
         catch (HttpRequestException) { text = string.Empty; }
         catch (OperationCanceledException) { text = string.Empty; }
         catch (JsonException) { text = string.Empty; }
+        catch (Exception exception)
+        {
+            global::Android.Util.Log.Error("VOD chapters", $"Chapter load failed for {url}: {exception}");
+            text = "챕터 정보를 불러오지 못했습니다.";
+        }
         try
         {
             var resultIsCurrent = false;
@@ -1298,23 +1302,7 @@ internal sealed class AndroidHomeView : UserControl
         favoriteButton.VerticalContentAlignment = VerticalAlignment.Center;
         favoriteButton.PointerPressed += (_, e) => e.Handled = true;
         Button chapterButton = null!;
-        chapterButton = MakeButton("\uD83D\uDD16", async () =>
-        {
-            var text = "챕터 정보가 없습니다.";
-            if (!string.IsNullOrWhiteSpace(media.OnlineUrl)) await StartChapterLoad(channel.Platform, media.OnlineUrl, media.Title);
-            if (media.OnlineUrl is not null && _chapterTextByUrl.TryGetValue(media.OnlineUrl, out var loadedText)) text = loadedText;
-            var iconBrush = Brush(text.Contains("\n", StringComparison.Ordinal) ? "#7156E8" : "#85899B");
-            chapterButton.Foreground = iconBrush;
-            if (chapterButton.Content is Avalonia.Controls.Shapes.Path chapterPath) chapterPath.Stroke = iconBrush;
-            ToolTip.SetTip(chapterButton, text);
-            var dialog = new Window
-            {
-                Title = "VOD 챕터",
-                Content = new ScrollViewer { Padding = new Thickness(20), Content = new TextBlock { Text = text, TextWrapping = TextWrapping.Wrap } }
-            };
-            if (TopLevel.GetTopLevel(this) is Window owner) await dialog.ShowDialog(owner);
-            else dialog.Show();
-        });
+        chapterButton = MakeButton("\uD83D\uDD16", () => _ = ShowChapterDialogAsync(channel.Platform, media, chapterButton));
         chapterButton.Width = 36;
         chapterButton.Height = 36;
         chapterButton.Background = Brushes.Transparent;
@@ -1492,7 +1480,7 @@ internal sealed class AndroidHomeView : UserControl
             Grid.SetRow(cardInfo, 2);
         }
         mediaVisual = new MediaCardVisual(thumbnailContent, thumbnailImage, playIndicator,
-            LibraryTransfer.NormalizePlatform(channel.Platform), media.ThumbnailUrl, media.OnlineUrl,
+            LibraryTransfer.NormalizePlatform(channel.Platform), media.Title, media.ThumbnailUrl, media.OnlineUrl,
             media.LastPositionSeconds, isWatching, playbackTime, playbackProgress, totalDuration, inlineDuration);
         _mediaCardVisuals.Add(mediaVisual);
         var card = Card(cardBody);
@@ -1510,6 +1498,32 @@ internal sealed class AndroidHomeView : UserControl
         RegisterMediaOpenTap(thumbnailContent);
         RegisterMediaOpenTap(titleText);
         return card;
+    }
+
+    private async Task ShowChapterDialogAsync(string platform, SavedMedia media, Button chapterButton)
+    {
+        try
+        {
+            var text = "챕터 정보가 없습니다.";
+            if (!string.IsNullOrWhiteSpace(media.OnlineUrl)) await StartChapterLoad(platform, media.OnlineUrl, media.Title);
+            if (media.OnlineUrl is not null && _chapterTextByUrl.TryGetValue(media.OnlineUrl, out var loadedText)) text = loadedText;
+            var iconBrush = Brush(text.Contains("\n", StringComparison.Ordinal) ? MediaAccent(platform, media.OnlineUrl) : "#85899B");
+            chapterButton.Foreground = iconBrush;
+            if (chapterButton.Content is Avalonia.Controls.Shapes.Path chapterPath) { chapterPath.Stroke = iconBrush; chapterPath.Fill = iconBrush; }
+            ToolTip.SetTip(chapterButton, text);
+
+            var activity = MainActivity.Current;
+            if (activity is null || activity.IsFinishing || activity.IsDestroyed) return;
+            new global::Android.App.AlertDialog.Builder(activity)
+                .SetTitle("VOD 챕터")
+                .SetMessage(text)
+                .SetPositiveButton("닫기", (_, _) => { })
+                .Show();
+        }
+        catch (Exception exception)
+        {
+            global::Android.Util.Log.Error("VOD chapters", $"Chapter dialog failed: {exception}");
+        }
     }
 
     private void ShowMemoEditor(SavedChannel channel, SavedMedia media, double scrollOffset, Action<string> onSaved)
@@ -1628,6 +1642,8 @@ internal sealed class AndroidHomeView : UserControl
                     visual.DurationCancellation = new CancellationTokenSource(TimeSpan.FromSeconds(22));
                     _ = LoadMediaDurationAsync(visual, visual.DurationCancellation);
                 }
+                if (!string.IsNullOrWhiteSpace(visual.OnlineUrl) && !_chapterTextByUrl.ContainsKey(visual.OnlineUrl))
+                    _ = StartChapterLoad(visual.Platform, visual.OnlineUrl, visual.Title);
                 continue;
             }
 
@@ -1871,7 +1887,7 @@ internal sealed class AndroidHomeView : UserControl
         _mediaCardVisuals.Clear();
     }
 
-    private sealed class MediaCardVisual(Control viewportElement, Image image, Control placeholder, string platform,
+    private sealed class MediaCardVisual(Control viewportElement, Image image, Control placeholder, string platform, string title,
         string? thumbnailUrl, string? onlineUrl, double positionSeconds, bool isWatching,
         Button positionButton, ProgressBar progressBar, TextBlock durationLabel, TextBlock inlineDurationLabel)
     {
@@ -1879,6 +1895,7 @@ internal sealed class AndroidHomeView : UserControl
         public Image Image { get; } = image;
         public Control Placeholder { get; } = placeholder;
         public string Platform { get; } = platform;
+        public string Title { get; } = title;
         public string? ThumbnailUrl { get; private set; } = thumbnailUrl;
         public string? OnlineUrl { get; } = onlineUrl;
         public double PositionSeconds { get; set; } = positionSeconds;

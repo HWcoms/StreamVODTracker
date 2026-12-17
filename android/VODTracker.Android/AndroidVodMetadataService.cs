@@ -40,9 +40,8 @@ internal static class AndroidVodMetadataService
                     .Where(item => item.Seconds >= 0 && item.Title.Length > 0).OrderBy(item => item.Seconds).ToArray();
                 if (starts.Length == 0) return "챕터 정보가 없습니다.";
                 if (starts.Length == 1 && TitlesMatch(starts[0].Title, videoTitle)) return "챕터 정보가 없습니다.";
-                var duration = await GetDurationSecondsAsync(platform, vodUrl, cancellationToken) ?? starts[^1].Seconds;
                 return string.Join("\n", starts.Select((item, index) =>
-                    $"{TimeSpan.FromSeconds(item.Seconds):hh\\:mm\\:ss}–{TimeSpan.FromSeconds(index + 1 < starts.Length ? starts[index + 1].Seconds : duration):hh\\:mm\\:ss}  {item.Title}"));
+                    $"{FormatChapterTime(item.Seconds)}–{(index + 1 < starts.Length ? FormatChapterTime(starts[index + 1].Seconds) : "끝")}  {item.Title}"));
             }
             else
             {
@@ -65,6 +64,7 @@ internal static class AndroidVodMetadataService
         catch (HttpRequestException) { return "챕터 정보를 불러오지 못했습니다."; }
         catch (OperationCanceledException) { return "챕터 정보를 불러오지 못했습니다."; }
         catch (JsonException) { return "챕터 정보를 불러오지 못했습니다."; }
+        catch (ArgumentOutOfRangeException) { return "챕터 정보에 잘못된 시간이 포함되어 있습니다."; }
     }
 
     private static bool TitlesMatch(string chapterTitle, string? videoTitle)
@@ -165,9 +165,9 @@ internal static class AndroidVodMetadataService
 
     private static string FormatChapterTime(double seconds)
     {
-        if (!double.IsFinite(seconds) || seconds <= 0) return "00:00";
+        if (!double.IsFinite(seconds) || seconds < 0 || seconds > TimeSpan.MaxValue.TotalSeconds) return "끝";
         var span = TimeSpan.FromSeconds(seconds);
-        return span.TotalHours >= 1 ? $"{(int)span.TotalHours}:{span.Minutes:00}:{span.Seconds:00}" : $"{span.Minutes}:{span.Seconds:00}";
+        return span.TotalHours >= 1 ? $"{(long)span.TotalHours}:{span.Minutes:00}:{span.Seconds:00}" : $"{span.Minutes}:{span.Seconds:00}";
     }
 
     private static HttpClient CreateSoopClient()
