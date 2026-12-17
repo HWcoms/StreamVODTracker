@@ -58,3 +58,6 @@ Desktop.ini
 **/credentials*.json
 **/client_secret*.json
 **/token*.json
+
+# Local Android build download cache
+/.build-localappdata/

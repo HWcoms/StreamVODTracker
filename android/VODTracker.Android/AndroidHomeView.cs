@@ -693,7 +693,7 @@ internal sealed class AndroidHomeView : UserControl
 
         var search = new TextBox
         {
-            PlaceholderText = "VOD 제목 검색",
+            PlaceholderText = "VOD 제목 또는 노트 검색",
             MinHeight = 42,
             VerticalContentAlignment = VerticalAlignment.Center,
             Background = Brush("#FFFFFF"),
@@ -783,7 +783,8 @@ internal sealed class AndroidHomeView : UserControl
             var selectedStatus = statusFilter.SelectedItem as string ?? string.Empty;
             var currentChannelData = _libraryStore.LoadAll().FirstOrDefault(item => ChannelKey(item.Channel) == ChannelKey(data.Channel)) ?? data;
             var filteredItems = currentChannelData.Media
-                .Where(item => (query.Length == 0 || item.Title.Contains(query, StringComparison.CurrentCultureIgnoreCase)) &&
+                .Where(item => (query.Length == 0 || item.Title.Contains(query, StringComparison.CurrentCultureIgnoreCase) ||
+                    (!string.IsNullOrEmpty(item.Memo) && item.Memo.Contains(query, StringComparison.CurrentCultureIgnoreCase))) &&
                     (!_showFavoritesOnly || item.Favorite) &&
                     (selectedStatusIndex == 0 || NormalizeWatchStatus(item.WatchStatus) == selectedStatus))
                 .ToArray();

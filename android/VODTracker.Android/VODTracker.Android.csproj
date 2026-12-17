@@ -5,7 +5,7 @@
     <SupportedOSPlatformVersion>31</SupportedOSPlatformVersion>
     <Nullable>enable</Nullable>
     <ApplicationId>com.hwcoms.streamvodtracker</ApplicationId>
-    <ApplicationVersion>2</ApplicationVersion>
+    <ApplicationVersion>3</ApplicationVersion>
     <ApplicationDisplayVersion>$(VersionPrefix)</ApplicationDisplayVersion>
     <ApplicationTitle>Stream VOD Tracker</ApplicationTitle>
     <AndroidPackageFormat>apk</AndroidPackageFormat>
