@@ -39,7 +39,7 @@ internal sealed class GoogleDriveSyncClient
         var payload = DriveLibraryCodec.Deserialize(body);
         return payload.Channels.Select(channel => new SavedChannelData(
             channel.Channel with { ProfileImageUrl = null, ProfileImagePath = null },
-            channel.Media.Select(media => media with { ThumbnailUrl = null, ThumbnailPath = null }).ToArray())).ToArray();
+            channel.Media.Select(media => media with { ThumbnailUrl = null, ThumbnailPath = null }).ToArray(), channel.DeletedVodIds ?? [], channel.RemovedChannelVodIds ?? [])).ToArray();
     }
 
     public async Task<bool> HasRemoteChangesAsync(CancellationToken cancellationToken = default)
@@ -55,7 +55,7 @@ internal sealed class GoogleDriveSyncClient
     {
         var channels = library.Select(channel => new DriveChannelPayload(
             channel.Channel with { ProfileImageUrl = null, ProfileImagePath = null },
-            channel.Media.Select(media => media with { ThumbnailUrl = null, ThumbnailPath = null }).ToArray())).ToArray();
+            channel.Media.Select(media => media with { ThumbnailUrl = null, ThumbnailPath = null }).ToArray(), channel.DeletedVodIds ?? [], channel.RemovedChannelVodIds ?? [])).ToArray();
         var bytes = DriveLibraryCodec.Serialize(new DriveLibraryPayload(1, DateTimeOffset.UtcNow, channels));
         var accessToken = await GetAccessTokenAsync(cancellationToken);
         _fileId ??= await FindOrMigrateSyncFileAsync(accessToken, cancellationToken);

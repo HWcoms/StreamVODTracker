@@ -22,7 +22,9 @@ public static class DriveLibraryCodec
                 .Select(channel => new DriveChannelPayload(
                     channel.Channel with { ProfileImageUrl = null, ProfileImagePath = null },
                     channel.Media.Select(media => media with { ThumbnailUrl = null, ThumbnailPath = null })
-                        .OrderBy(media => media.VodId, StringComparer.OrdinalIgnoreCase).ToArray()))
+                        .OrderBy(media => media.VodId, StringComparer.OrdinalIgnoreCase).ToArray(),
+                    (channel.DeletedVodIds ?? []).OrderBy(id => id, StringComparer.OrdinalIgnoreCase).ToArray(),
+                    (channel.RemovedChannelVodIds ?? []).OrderBy(id => id, StringComparer.OrdinalIgnoreCase).ToArray()))
                 .OrderBy(channel => DriveLibraryMerger.GetChannelKey(channel.Channel), StringComparer.OrdinalIgnoreCase)
                 .ToArray();
             return JsonSerializer.SerializeToUtf8Bytes(payload, JsonOptions);

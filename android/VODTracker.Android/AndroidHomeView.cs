@@ -23,6 +23,13 @@ internal sealed class AndroidHomeView : UserControl
     private static bool _isDarkTheme;
     private readonly AndroidSettingsStore _settings;
     private readonly AndroidLibraryStore _libraryStore = new();
+    private readonly Dictionary<string, string> _chapterTextByUrl = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _chapterLoads = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, Task> _chapterLoadTasks = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, int> _chapterLoadGenerationByUrl = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, CancellationTokenSource> _chapterLoadCancellationByUrl = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, List<Button>> _chapterButtonsByUrl = new(StringComparer.OrdinalIgnoreCase);
+    private bool _chapterSearchLoadRunning;
     private readonly AndroidDriveSyncService _driveSyncService;
     private readonly ContentControl _pageHost = new() { Background = Brush("#F5F6FA") };
     private readonly TextBlock _pageTitle = new();
@@ -553,6 +560,7 @@ internal sealed class AndroidHomeView : UserControl
         Grid.SetColumn((Control)((Grid)button.Content).Children[1], 1);
         button.Click += (_, _) =>
         {
+            ResetChapterCache(data.Media.Select(media => media.OnlineUrl));
             _selectedChannelKey = ChannelKey(data.Channel);
             ShowLibrary();
         };
@@ -784,7 +792,8 @@ internal sealed class AndroidHomeView : UserControl
             var currentChannelData = _libraryStore.LoadAll().FirstOrDefault(item => ChannelKey(item.Channel) == ChannelKey(data.Channel)) ?? data;
             var filteredItems = currentChannelData.Media
                 .Where(item => (query.Length == 0 || item.Title.Contains(query, StringComparison.CurrentCultureIgnoreCase) ||
-                    (!string.IsNullOrEmpty(item.Memo) && item.Memo.Contains(query, StringComparison.CurrentCultureIgnoreCase))) &&
+                    (!string.IsNullOrEmpty(item.Memo) && item.Memo.Contains(query, StringComparison.CurrentCultureIgnoreCase)) ||
+                    (item.OnlineUrl is not null && _chapterTextByUrl.TryGetValue(item.OnlineUrl, out var chapterText) && chapterText.Contains(query, StringComparison.CurrentCultureIgnoreCase))) &&
                     (!_showFavoritesOnly || item.Favorite) &&
                     (selectedStatusIndex == 0 || NormalizeWatchStatus(item.WatchStatus) == selectedStatus))
                 .ToArray();
@@ -801,12 +810,16 @@ internal sealed class AndroidHomeView : UserControl
                 if (loadMoreButton is not null) mediaList.Children.Remove(loadMoreButton);
                 var end = Math.Min(displayedCount + mediaCardBatchSize, mediaItems.Length);
                 for (; displayedCount < end; displayedCount++)
-                    mediaList.Children.Add(BuildMediaCard(data.Channel, mediaItems[displayedCount], accent,
+                {
+                    var media = mediaItems[displayedCount];
+                    mediaList.Children.Add(BuildMediaCard(data.Channel, media, accent,
                         isFavoriteChange =>
                         {
                             if ((isFavoriteChange && _showFavoritesOnly) || (!isFavoriteChange && (_showFavoritesOnly || statusFilter.SelectedIndex != 0)))
                                 RefreshMediaList();
                         }));
+                    if (!string.IsNullOrWhiteSpace(media.OnlineUrl)) _ = StartChapterLoad(data.Channel.Platform, media.OnlineUrl, media.Title);
+                }
                 if (displayedCount < mediaItems.Length)
                 {
                     loadMoreButton = MakeButton($"더 불러오기 ({displayedCount}/{mediaItems.Length})", AppendNextBatch);
@@ -833,7 +846,12 @@ internal sealed class AndroidHomeView : UserControl
             _loadMoreMediaCards = displayedCount < mediaItems.Length ? AppendNextBatch : null;
             AppendNextBatch();
         }
-        search.TextChanged += (_, _) => { _loadMoreMediaCards = null; RefreshMediaList(); };
+        search.TextChanged += (_, _) =>
+        {
+            _loadMoreMediaCards = null;
+            RefreshMediaList();
+            if (!string.IsNullOrWhiteSpace(search.Text)) _ = LoadAllChaptersForSearchAsync(data, RefreshMediaList);
+        };
         statusFilter.SelectionChanged += (_, _) => { _loadMoreMediaCards = null; RefreshMediaList(); };
         sortOrder.SelectionChanged += (_, _) => { _loadMoreMediaCards = null; RefreshMediaList(); };
         content.Children.Add(mediaList);
@@ -980,6 +998,8 @@ internal sealed class AndroidHomeView : UserControl
                 await Dispatcher.UIThread.InvokeAsync(() =>
                 {
                     if (!ReferenceEquals(_activePageScrollViewer, mediaScrollViewer)) return;
+                    if (refreshThumbnails)
+                        ResetChapterCache(data.Media.Select(media => media.OnlineUrl).Concat(videos.Select(video => video.Url)));
                     RefreshMediaList();
                     if (refreshThumbnails && MainActivity.Current is { IsFinishing: false, IsDestroyed: false } activity)
                     {
@@ -1057,8 +1077,103 @@ internal sealed class AndroidHomeView : UserControl
         };
     }
 
+    private Task StartChapterLoad(string platform, string url, string? title = null)
+    {
+        if (_chapterTextByUrl.ContainsKey(url)) return Task.CompletedTask;
+        if (_chapterLoadTasks.TryGetValue(url, out var existing)) return existing;
+        _chapterLoads.Add(url);
+        var generation = _chapterLoadGenerationByUrl.GetValueOrDefault(url);
+        var cancellation = new CancellationTokenSource();
+        _chapterLoadCancellationByUrl[url] = cancellation;
+        var task = LoadChapterTextAsync(platform, url, title, generation, cancellation);
+        _chapterLoadTasks[url] = task;
+        return task;
+    }
+
+    private async Task LoadChapterTextAsync(string platform, string url, string? title, int generation, CancellationTokenSource cancellation)
+    {
+        string text;
+        try { text = await AndroidVodMetadataService.GetChaptersTextAsync(platform, url, title, cancellation.Token); }
+        catch (HttpRequestException) { text = string.Empty; }
+        catch (OperationCanceledException) { text = string.Empty; }
+        catch (JsonException) { text = string.Empty; }
+        try
+        {
+            var resultIsCurrent = false;
+            await Dispatcher.UIThread.InvokeAsync(() =>
+            {
+                if (_chapterLoadGenerationByUrl.GetValueOrDefault(url) != generation) return;
+                _chapterTextByUrl[url] = text;
+                resultIsCurrent = true;
+            });
+            if (!resultIsCurrent) return;
+            await Dispatcher.UIThread.InvokeAsync(() =>
+            {
+                if (!_chapterButtonsByUrl.TryGetValue(url, out var buttons)) return;
+                foreach (var button in buttons)
+                {
+                    var color = text.Contains("\n", StringComparison.Ordinal) ? MediaAccent(platform, url) : "#9699A6";
+                    var brush = Brush(color);
+                    button.Foreground = brush;
+                    if (button.Content is Avalonia.Controls.Shapes.Path icon) { icon.Stroke = brush; icon.Fill = brush; }
+                }
+            });
+        }
+        finally
+        {
+            if (_chapterLoadCancellationByUrl.TryGetValue(url, out var active) && ReferenceEquals(active, cancellation))
+            {
+                _chapterLoadCancellationByUrl.Remove(url);
+                cancellation.Dispose();
+            }
+        }
+    }
+
+    private void ResetChapterCache(IEnumerable<string?> urls)
+    {
+        foreach (var url in urls.Where(url => !string.IsNullOrWhiteSpace(url)).Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            _chapterLoadGenerationByUrl[url!] = _chapterLoadGenerationByUrl.GetValueOrDefault(url!) + 1;
+            _chapterTextByUrl.Remove(url!);
+            _chapterLoads.Remove(url!);
+            _chapterLoadTasks.Remove(url!, out var pending);
+            if (_chapterLoadCancellationByUrl.Remove(url!, out var cancellation))
+            {
+                cancellation.Cancel();
+                if (pending is not null)
+                    _ = pending.ContinueWith(_ => cancellation.Dispose(), TaskScheduler.Default);
+                else
+                    cancellation.Dispose();
+            }
+            _chapterButtonsByUrl.Remove(url!);
+        }
+    }
+
+    private async Task LoadAllChaptersForSearchAsync(SavedChannelData data, Action refresh)
+    {
+        if (_chapterSearchLoadRunning) return;
+        _chapterSearchLoadRunning = true;
+        try
+        {
+        var tasks = data.Media.Where(item => !string.IsNullOrWhiteSpace(item.OnlineUrl))
+            .Select(item => StartChapterLoad(data.Channel.Platform, item.OnlineUrl!, item.Title)).ToArray();
+        await Task.WhenAll(tasks);
+        await Dispatcher.UIThread.InvokeAsync(refresh);
+        }
+        finally { _chapterSearchLoadRunning = false; }
+    }
+
+    private static string MediaAccent(string platform, string? url)
+    {
+        if (Uri.TryCreate(url, UriKind.Absolute, out var uri) &&
+            (uri.Host.Contains("youtube.com", StringComparison.OrdinalIgnoreCase) || uri.Host.Equals("youtu.be", StringComparison.OrdinalIgnoreCase)))
+            return "#FF0000";
+        return LibraryTransfer.NormalizePlatform(platform) == "SOOP" ? "#55B8F2" : "#35B879";
+    }
+
     private Control BuildMediaCard(SavedChannel channel, SavedMedia media, string accent, Action<bool> refreshFilteredList)
     {
+        var mediaAccent = MediaAccent(channel.Platform, media.OnlineUrl);
         var status = NormalizeWatchStatus(media.WatchStatus);
         var statusColor = status switch
         {
@@ -1182,6 +1297,49 @@ internal sealed class AndroidHomeView : UserControl
         favoriteButton.HorizontalContentAlignment = HorizontalAlignment.Center;
         favoriteButton.VerticalContentAlignment = VerticalAlignment.Center;
         favoriteButton.PointerPressed += (_, e) => e.Handled = true;
+        Button chapterButton = null!;
+        chapterButton = MakeButton("\uD83D\uDD16", async () =>
+        {
+            var text = "챕터 정보가 없습니다.";
+            if (!string.IsNullOrWhiteSpace(media.OnlineUrl)) await StartChapterLoad(channel.Platform, media.OnlineUrl, media.Title);
+            if (media.OnlineUrl is not null && _chapterTextByUrl.TryGetValue(media.OnlineUrl, out var loadedText)) text = loadedText;
+            var iconBrush = Brush(text.Contains("\n", StringComparison.Ordinal) ? "#7156E8" : "#85899B");
+            chapterButton.Foreground = iconBrush;
+            if (chapterButton.Content is Avalonia.Controls.Shapes.Path chapterPath) chapterPath.Stroke = iconBrush;
+            ToolTip.SetTip(chapterButton, text);
+            var dialog = new Window
+            {
+                Title = "VOD 챕터",
+                Content = new ScrollViewer { Padding = new Thickness(20), Content = new TextBlock { Text = text, TextWrapping = TextWrapping.Wrap } }
+            };
+            if (TopLevel.GetTopLevel(this) is Window owner) await dialog.ShowDialog(owner);
+            else dialog.Show();
+        });
+        chapterButton.Width = 36;
+        chapterButton.Height = 36;
+        chapterButton.Background = Brushes.Transparent;
+        chapterButton.BorderThickness = new Thickness(0);
+        chapterButton.HorizontalContentAlignment = HorizontalAlignment.Center;
+        chapterButton.VerticalContentAlignment = VerticalAlignment.Center;
+        var chapterHasData = media.OnlineUrl is not null && _chapterTextByUrl.TryGetValue(media.OnlineUrl, out var existingChapters) && existingChapters.Contains("\n", StringComparison.Ordinal);
+        var chapterIconBrush = Brush(chapterHasData ? mediaAccent : "#9699A6");
+        chapterButton.Foreground = chapterIconBrush;
+        chapterButton.Content = new Avalonia.Controls.Shapes.Path
+        {
+            Data = Geometry.Parse("M 5,2 L 19,2 L 19,22 L 12,17 L 5,22 Z"),
+            Stroke = chapterIconBrush,
+            StrokeThickness = 1.8,
+            Fill = chapterIconBrush,
+            Width = 14,
+            Height = 20,
+            Stretch = Stretch.Uniform
+        };
+        if (!string.IsNullOrWhiteSpace(media.OnlineUrl))
+        {
+            if (!_chapterButtonsByUrl.TryGetValue(media.OnlineUrl, out var buttons)) _chapterButtonsByUrl[media.OnlineUrl] = buttons = [];
+            buttons.Add(chapterButton);
+        }
+        ToolTip.SetTip(chapterButton, "VOD 챕터 보기");
         var titleText = new TextBlock
         {
             Text = media.Title,
@@ -1194,15 +1352,17 @@ internal sealed class AndroidHomeView : UserControl
         };
         var titleRow = new Grid
         {
-            ColumnDefinitions = new ColumnDefinitions("*,Auto"),
+            ColumnDefinitions = new ColumnDefinitions("*,Auto,Auto"),
             ColumnSpacing = 4,
             Children =
             {
                 titleText,
+                chapterButton,
                 favoriteButton
             }
         };
         Grid.SetColumn(favoriteButton, 1);
+        Grid.SetColumn(chapterButton, 2);
         var noteText = new TextBlock
         {
             Text = string.IsNullOrWhiteSpace(media.Memo) ? "\uB178\uD2B8 \uCD94\uAC00" : media.Memo,
@@ -1222,7 +1382,7 @@ internal sealed class AndroidHomeView : UserControl
                 noteText.Foreground = string.IsNullOrWhiteSpace(memo) ? Brush("#9699A6") : Brush("#777B8B");
             });
         };
-        var noteButton = MakeButton("\uD83D\uDCDD", () => ShowMemoEditor(channel, media, _activePageScrollViewer?.Offset.Y ?? 0, memo =>
+        var noteButton = MakeButton("✎", () => ShowMemoEditor(channel, media, _activePageScrollViewer?.Offset.Y ?? 0, memo =>
         {
             media = media with { Memo = memo };
             noteText.Text = string.IsNullOrWhiteSpace(memo) ? "\uB178\uD2B8 \uCD94\uAC00" : memo;
@@ -1232,6 +1392,7 @@ internal sealed class AndroidHomeView : UserControl
         noteButton.Height = 36;
         noteButton.Padding = new Thickness(0);
         noteButton.FontSize = 17;
+        noteButton.Foreground = Brush(mediaAccent);
         noteButton.Background = Brushes.Transparent;
         noteButton.BorderThickness = new Thickness(0);
         noteButton.HorizontalContentAlignment = HorizontalAlignment.Center;
@@ -1293,7 +1454,7 @@ internal sealed class AndroidHomeView : UserControl
             Children =
             {
                 titleRow,
-                new TextBlock { Text = sourceLabel, FontSize = 11, Foreground = Brush(accent), VerticalAlignment = VerticalAlignment.Center },
+                new TextBlock { Text = sourceLabel, FontSize = 11, Foreground = Brush(mediaAccent), VerticalAlignment = VerticalAlignment.Center },
                 new StackPanel { Spacing = 4, Children = { playbackPositionRow, playbackProgress, totalDuration } },
                 noteText,
                 bottomRow

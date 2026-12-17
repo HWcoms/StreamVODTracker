@@ -44,6 +44,11 @@ public partial class MainWindow : Window
     private readonly HashSet<MediaCard> _dragSelectionBase = [];
     private readonly HashSet<string> _durationRefreshInProgress = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<MediaCard> _durationRefreshAttempted = [];
+    private readonly HashSet<MediaCard> _chapterFetchAttempted = [];
+    private readonly Dictionary<MediaCard, Task> _chapterFetchTasks = [];
+    private readonly Dictionary<MediaCard, CancellationTokenSource> _chapterFetchCancellation = [];
+    private static readonly SemaphoreSlim ChapterLoadLimiter = new(3);
+    private readonly DispatcherTimer _chapterSearchTimer = new() { Interval = TimeSpan.FromMilliseconds(600) };
     private readonly Dictionary<string, CancellationTokenSource> _durationRefreshCancellation = new(StringComparer.OrdinalIgnoreCase);
     private static readonly SemaphoreSlim SoopDurationLoadLimiter = new(4);
     private static readonly HttpClient SoopDurationHttpClient = CreateSoopDurationHttpClient();
@@ -109,6 +114,16 @@ public partial class MainWindow : Window
         ApplyTheme(_settingsStore.LoadIsDarkTheme());
         AppLogger.Info("MainWindow", $"Loaded local library. Channels={_channels.Count}; Cards={_allCards.Count}");
         _searchDurationRefreshTimer.Tick += SearchDurationRefreshTimer_Tick;
+        _chapterSearchTimer.Tick += async (_, _) =>
+        {
+            _chapterSearchTimer.Stop();
+            try { await LoadAllChaptersForSearchAsync(); }
+            catch (OperationCanceledException) { }
+            catch (Exception exception)
+            {
+                AppLogger.Error("Chapters", "Failed while loading chapters for search.", exception);
+            }
+        };
         _channelStatusTimer.Tick += ChannelStatusTimer_Tick;
         _refreshNotificationTimer.Tick += (_, _) =>
         {
@@ -247,6 +262,8 @@ public partial class MainWindow : Window
                 NormalizeDriveSnapshot(saved);
             var channel = new ChannelEntry(saved.Channel.Platform, saved.Channel.ChannelId, saved.Channel.Name,
                 saved.Channel.Description, saved.Channel.Url);
+            channel.DeletedVodIds.UnionWith(saved.DeletedVodIds ?? []);
+            channel.RemovedChannelVodIds.UnionWith(saved.RemovedChannelVodIds ?? []);
             channel.ProfileImageUrl = saved.Channel.ProfileImageUrl;
             channel.ProfileImagePath = saved.Channel.ProfileImagePath;
             _channels.Add(channel);
@@ -319,7 +336,7 @@ public partial class MainWindow : Window
         var savedMedia = cards.Select(card => new SavedMedia(
             card.Title,
             card.PlatformLabel,
-            string.IsNullOrWhiteSpace(card.OnlineUrl) ? "파일" : "URL",
+            card.IsChannelVod ? "VOD" : string.IsNullOrWhiteSpace(card.OnlineUrl) ? "\uD30C\uC77C" : "URL",
             "",
             "",
             card.PublishedAt,
@@ -334,11 +351,15 @@ public partial class MainWindow : Window
             card.Memo,
             card.UpdatedAt,
             card.IsFavorite)).ToArray();
-        return NormalizeDriveSnapshot(new SavedChannelData(savedChannel, savedMedia));
+        return NormalizeDriveSnapshot(new SavedChannelData(savedChannel, savedMedia, channel.DeletedVodIds.ToArray(), channel.RemovedChannelVodIds.ToArray()));
     }
 
     private static bool DriveSnapshotsEqual(SavedChannelData left, SavedChannelData right) =>
-        left.Channel == right.Channel && left.Media.SequenceEqual(right.Media);
+        left.Channel == right.Channel && left.Media.SequenceEqual(right.Media) &&
+        (left.DeletedVodIds ?? []).OrderBy(id => id, StringComparer.OrdinalIgnoreCase)
+            .SequenceEqual((right.DeletedVodIds ?? []).OrderBy(id => id, StringComparer.OrdinalIgnoreCase), StringComparer.OrdinalIgnoreCase) &&
+        (left.RemovedChannelVodIds ?? []).OrderBy(id => id, StringComparer.OrdinalIgnoreCase)
+            .SequenceEqual((right.RemovedChannelVodIds ?? []).OrderBy(id => id, StringComparer.OrdinalIgnoreCase), StringComparer.OrdinalIgnoreCase);
 
     private static SavedChannelData NormalizeDriveSnapshot(SavedChannelData saved) => new(
         saved.Channel with { ProfileImageUrl = null, ProfileImagePath = null },
@@ -350,7 +371,9 @@ public partial class MainWindow : Window
             ThumbnailPath = null,
             Availability = "",
             UpdatedAt = null
-        }).OrderBy(media => media.VodId, StringComparer.OrdinalIgnoreCase).ToArray());
+        }).OrderBy(media => media.VodId, StringComparer.OrdinalIgnoreCase).ToArray(),
+        (saved.DeletedVodIds ?? []).Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(id => id, StringComparer.OrdinalIgnoreCase).ToArray(),
+        (saved.RemovedChannelVodIds ?? []).Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(id => id, StringComparer.OrdinalIgnoreCase).ToArray());
 
     private async void DriveUploadTimer_Tick(object? sender, EventArgs e)
     {
@@ -411,10 +434,14 @@ public partial class MainWindow : Window
                 if (channel is null) continue;
                 foreach (var video in videos)
                 {
+                    var vodId = LibraryTransfer.GetVodId(channel.Platform, video.Url, "", video.Title);
+                    channel.DeletedVodIds.Remove(vodId);
+                    channel.RemovedChannelVodIds.Remove(vodId);
                     var existing = _allCards.FirstOrDefault(card =>
                         string.Equals(card.OnlineUrl?.TrimEnd('/'), video.Url.TrimEnd('/'), StringComparison.OrdinalIgnoreCase));
                     if (existing is not null)
                     {
+                        existing.MarkAsChannelVod();
                         if (video.DurationSeconds is > 0) existing.SetDuration(video.DurationSeconds);
                         _ = RefreshCardThumbnailAsync(existing, video.ThumbnailUrl);
                         continue;
@@ -479,6 +506,8 @@ public partial class MainWindow : Window
                     ProfileImageUrl = localVersion?.Channel.ProfileImageUrl,
                     ProfileImagePath = localVersion?.Channel.ProfileImagePath
                 };
+                channel.DeletedVodIds.UnionWith(saved.DeletedVodIds ?? []);
+                channel.RemovedChannelVodIds.UnionWith(saved.RemovedChannelVodIds ?? []);
                 var cards = saved.Media.Select(item =>
                 {
                     localMedia.TryGetValue(item.VodId, out var localItem);
@@ -1199,6 +1228,7 @@ public partial class MainWindow : Window
     {
         if (_isChannelPointerTracking)
         {
+            var previouslySelectedChannels = _selectedChannelUrls.ToHashSet(StringComparer.OrdinalIgnoreCase);
             var current = e.GetPosition(ChannelPanel);
             var wasLasso = _isChannelLassoSelecting;
             var pressedChannel = _channelPressedTarget;
@@ -1212,6 +1242,9 @@ public partial class MainWindow : Window
                 ClearChannelSelection();
             }
             _selectedChannel = _channels.FirstOrDefault(channel => _selectedChannelUrls.Contains(channel.ChannelUrl));
+            var enteredChannelUrls = _selectedChannelUrls.Except(previouslySelectedChannels, StringComparer.OrdinalIgnoreCase).ToArray();
+            if (enteredChannelUrls.Length > 0)
+                ResetChapterFetches(_allCards.Where(card => card.ChannelUrl is not null && enteredChannelUrls.Contains(card.ChannelUrl, StringComparer.OrdinalIgnoreCase)));
             _isChannelPointerTracking = false;
             _isChannelLassoSelecting = false;
             _channelPressedTarget = null;
@@ -1445,6 +1478,11 @@ public partial class MainWindow : Window
             .ToArray();
         foreach (var card in selected)
         {
+            var owner = affectedChannels.FirstOrDefault(channel => channel!.ChannelUrl == card.ChannelUrl);
+            if (owner is not null && card.IsChannelVod)
+                owner.RemovedChannelVodIds.Add(card.VodId);
+            else if (owner is not null)
+                owner.DeletedVodIds.Add(card.VodId);
             _allCards.Remove(card);
             card.Dispose();
         }
@@ -1683,6 +1721,95 @@ public partial class MainWindow : Window
         if (card.ChannelUrl is not null && _channels.FirstOrDefault(channel => channel.ChannelUrl == card.ChannelUrl) is { } channel)
             SaveChannel(channel);
         UpdateCards();
+    }
+
+    private async void ChapterButton_Click(object? sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { DataContext: MediaCard card }) return;
+        try
+        {
+            if (!card.HasChapterFetchCompleted)
+            {
+                var fetch = StartChapterFetch(card);
+                if (!fetch.IsCompleted)
+                {
+                    card.IsChapterLoading = true;
+                    try { await fetch; }
+                    finally { card.IsChapterLoading = false; }
+                }
+            }
+            var lines = card.Chapters.Count == 0 ? "챕터 정보를 찾지 못했습니다." : card.ChapterOverlayText;
+            var dialog = new Window
+            {
+                Title = "VOD 챕터", Width = 480, Height = 560, MinWidth = 320, MinHeight = 300,
+                WindowStartupLocation = WindowStartupLocation.CenterOwner,
+                Content = new ScrollViewer { Padding = new Avalonia.Thickness(18), Content = new TextBlock { Text = lines, TextWrapping = Avalonia.Media.TextWrapping.Wrap } }
+            };
+            await dialog.ShowDialog(this);
+        }
+        catch (Exception exception) when (exception is HttpRequestException or TaskCanceledException or InvalidOperationException)
+        {
+            AppLogger.Warn("Chapters", $"Failed to display chapters: {exception.Message}");
+        }
+    }
+
+    private static async Task<IReadOnlyList<VodChapter>> FetchVodChaptersAsync(string platform, string? url, string? videoTitle = null, CancellationToken cancellationToken = default)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)) return [];
+        var acquiredLoadSlot = false;
+        try
+        {
+            await ChapterLoadLimiter.WaitAsync(cancellationToken);
+            acquiredLoadSlot = true;
+            using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+            client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36");
+            if (platform == "SOOP")
+            {
+                var vodId = uri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries).LastOrDefault(part => long.TryParse(part, out _));
+                if (vodId is null) return [];
+                var api = $"https://stbbs.sooplive.com/api/chapter/Controllers/ChapterListController.php?nTitleNo={Uri.EscapeDataString(vodId)}&szFileType=REVIEW";
+                using var chapterResponse = await client.GetAsync(api, cancellationToken);
+                chapterResponse.EnsureSuccessStatusCode();
+                using var chapterJson = System.Text.Json.JsonDocument.Parse(await chapterResponse.Content.ReadAsStringAsync());
+                if (!chapterJson.RootElement.TryGetProperty("data", out var data) || data.ValueKind != System.Text.Json.JsonValueKind.Array) return [];
+                var soopChapters = data.EnumerateArray().Select(item =>
+                    (Seconds: item.TryGetProperty("time_sec", out var time) && time.TryGetDouble(out var seconds) ? seconds : -1,
+                     Title: item.TryGetProperty("title", out var title) ? title.GetString()?.Trim() ?? "" : ""))
+                    .Where(item => item.Seconds >= 0 && item.Title.Length > 0).OrderBy(item => item.Seconds).ToArray();
+                if (soopChapters.Length == 0) return [];
+                if (soopChapters.Length == 1 && TitlesMatch(soopChapters[0].Title, videoTitle)) return [];
+                var duration = await FetchSoopVodDurationAsync(url, cancellationToken: cancellationToken);
+                return soopChapters.Select((item, index) => new VodChapter(item.Title, item.Seconds,
+                    index + 1 < soopChapters.Length ? soopChapters[index + 1].Seconds : duration ?? item.Seconds)).ToArray();
+            }
+            var html = await client.GetStringAsync(uri, cancellationToken);
+            if (IsYouTubeUrl(url))
+            {
+                var durationMatch = System.Text.RegularExpressions.Regex.Match(html, "\\\"lengthSeconds\\\"\\s*:\\s*\\\"(?<seconds>\\d+)\\\"");
+                double? duration = durationMatch.Success && double.TryParse(durationMatch.Groups["seconds"].Value,
+                    System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var parsedDuration)
+                    ? parsedDuration : null;
+                return YouTubeChapterParser.Parse(html, duration)
+                    .Select(chapter => new VodChapter(chapter.Title, chapter.StartSeconds, chapter.EndSeconds)).ToArray();
+            }
+            var matches = System.Text.RegularExpressions.Regex.Matches(html, "(?<time>(?:[0-9]{1,2}:)?[0-9]{1,2}:[0-9]{2})\\s*(?:[-–~:]\\s*)?(?<title>[^\\r\\n<>\\\"]{2,100})");
+            var starts = new List<(double Seconds, string Title)>();
+            foreach (System.Text.RegularExpressions.Match match in matches)
+            {
+                var parts = match.Groups["time"].Value.Split(':').Select(part => int.TryParse(part, out var n) ? n : 0).ToArray();
+                var seconds = parts.Length == 3 ? parts[0] * 3600 + parts[1] * 60 + parts[2] : parts[^2] * 60 + parts[^1];
+                var title = System.Net.WebUtility.HtmlDecode(match.Groups["title"].Value).Trim(' ', '\\', ',', ':');
+                title = System.Text.RegularExpressions.Regex.Replace(title, @"\s*[+-]\d{2}:\d{2}.*$", "").Trim();
+                if (title.Length > 1 && (starts.Count == 0 || seconds > starts[^1].Seconds)) starts.Add((seconds, title));
+            }
+            return starts.Select((item, index) => new VodChapter(item.Title, item.Seconds,
+                index + 1 < starts.Count ? starts[index + 1].Seconds : double.MaxValue)).ToArray();
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or OperationCanceledException or UriFormatException or System.Text.Json.JsonException) { return []; }
+        finally
+        {
+            if (acquiredLoadSlot) ChapterLoadLimiter.Release();
+        }
     }
 
     private void WatchStatus_Click(object? sender, RoutedEventArgs e)
@@ -2575,13 +2702,18 @@ public partial class MainWindow : Window
                 if (foundVideos.Count >= 60) _soopHasMoreByChannel.Add(channel.ChannelUrl);
                 else _soopHasMoreByChannel.Remove(channel.ChannelUrl);
             }
+            ResetChapterFetches(_allCards.Where(card => string.Equals(card.ChannelUrl, channel.ChannelUrl, StringComparison.OrdinalIgnoreCase)));
             var addedCount = 0;
             foreach (var video in foundVideos)
             {
+                var vodId = LibraryTransfer.GetVodId(channel.Platform, video.Url, "", video.Title);
+                channel.DeletedVodIds.Remove(vodId);
+                channel.RemovedChannelVodIds.Remove(vodId);
                 var existingCard = _allCards.FirstOrDefault(card =>
                     string.Equals(card.OnlineUrl?.TrimEnd('/'), video.Url.TrimEnd('/'), StringComparison.OrdinalIgnoreCase));
                 if (existingCard is not null)
                 {
+                    existingCard.MarkAsChannelVod();
                     if (video.DurationSeconds is > 0) existingCard.SetDuration(video.DurationSeconds);
                     _ = RefreshCardThumbnailAsync(existingCard, video.ThumbnailUrl);
                     if (!existingCard.HasKnownDuration && existingCard.HasLocalFilePath)
@@ -3632,6 +3764,8 @@ public partial class MainWindow : Window
     {
         UpdateCards();
         if (_isLoadingSettings) return;
+        _chapterSearchTimer.Stop();
+        if (!string.IsNullOrWhiteSpace(SearchBox.Text)) _chapterSearchTimer.Start();
         _searchDurationRefreshTimer.Stop();
         _searchDurationRefreshTimer.Start();
     }
@@ -3685,6 +3819,22 @@ public partial class MainWindow : Window
     private void RefreshUnknownVisibleCardDurations()
     {
         var viewportCards = GetViewportVisibleCards();
+        var visibleChapterCards = viewportCards.Where(card => card.HasOnlineUrl).ToHashSet();
+        foreach (var pair in _chapterFetchCancellation.Where(pair => !visibleChapterCards.Contains(pair.Key)).ToArray())
+        {
+            pair.Value.Cancel();
+            if (_chapterFetchTasks.TryGetValue(pair.Key, out var pending))
+                _ = pending.ContinueWith(_ => pair.Value.Dispose(), TaskScheduler.Default);
+            _chapterFetchCancellation.Remove(pair.Key);
+            _chapterFetchTasks.Remove(pair.Key);
+            _chapterFetchAttempted.Remove(pair.Key);
+        }
+        foreach (var card in visibleChapterCards.Where(card => !card.HasChapterFetchCompleted && _chapterFetchAttempted.Add(card)))
+        {
+            var cancellation = new CancellationTokenSource();
+            _chapterFetchCancellation[card] = cancellation;
+            StartChapterFetch(card, cancellation.Token);
+        }
         foreach (var card in viewportCards.Where(card => card.IsDurationPending &&
                      (card.ChannelUrl is null || !_durationRefreshInProgress.Contains(card.ChannelUrl))))
             _durationRefreshAttempted.Remove(card);
@@ -3766,6 +3916,7 @@ public partial class MainWindow : Window
             (string.IsNullOrWhiteSpace(query) ||
              card.Title.Contains(query, StringComparison.OrdinalIgnoreCase) ||
              card.Memo.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+             card.ChapterSearchText.Contains(query, StringComparison.OrdinalIgnoreCase) ||
              card.OnlineUrl?.Contains(query, StringComparison.OrdinalIgnoreCase) == true ||
              card.ChannelUrl?.Contains(query, StringComparison.OrdinalIgnoreCase) == true ||
              card.PublishedAt?.ToLocalTime().ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture)
@@ -3846,6 +3997,90 @@ public partial class MainWindow : Window
         ShowAllChannelsCard.Classes.Set("selected", _isShowAllChannels);
     }
 
+    private Task StartChapterFetch(MediaCard card, CancellationToken cancellationToken = default)
+    {
+        if (_chapterFetchTasks.TryGetValue(card, out var active))
+        {
+            if (!active.IsCompleted || card.HasChapterFetchCompleted) return active;
+            _chapterFetchTasks.Remove(card);
+        }
+        _chapterFetchAttempted.Add(card);
+        if (!cancellationToken.CanBeCanceled)
+        {
+            var cancellation = new CancellationTokenSource();
+            _chapterFetchCancellation[card] = cancellation;
+            cancellationToken = cancellation.Token;
+        }
+        var task = FetchVodChaptersForCardAsync(card, cancellationToken);
+        _chapterFetchTasks[card] = task;
+        return task;
+    }
+
+    private async Task FetchVodChaptersForCardAsync(MediaCard card, CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            var chapters = await FetchVodChaptersAsync(card.PlatformLabel, card.OnlineUrl, card.Title, cancellationToken);
+            if (!cancellationToken.IsCancellationRequested)
+                await Dispatcher.UIThread.InvokeAsync(() => card.SetChapters(chapters));
+        }
+        catch (OperationCanceledException)
+        {
+            // Scrolling away or refreshing cancels queued chapter work intentionally.
+        }
+        catch (Exception exception)
+        {
+            AppLogger.Warn("Chapters", $"Failed to fetch chapters for {card.VodId}: {exception.Message}");
+            if (!cancellationToken.IsCancellationRequested)
+                await Dispatcher.UIThread.InvokeAsync(() => card.SetChapters([]));
+        }
+        finally
+        {
+            if (cancellationToken.CanBeCanceled)
+                await Dispatcher.UIThread.InvokeAsync(() =>
+                {
+                    if (_chapterFetchCancellation.TryGetValue(card, out var source) && source.Token == cancellationToken)
+                    {
+                        _chapterFetchCancellation.Remove(card);
+                        source.Dispose();
+                    }
+                });
+        }
+    }
+
+    private void ResetChapterFetches(IEnumerable<MediaCard> cards)
+    {
+        foreach (var card in cards)
+        {
+            if (_chapterFetchCancellation.Remove(card, out var cancellation))
+            {
+                cancellation.Cancel();
+                if (_chapterFetchTasks.TryGetValue(card, out var pending))
+                    _ = pending.ContinueWith(_ => cancellation.Dispose(), TaskScheduler.Default);
+                else
+                    cancellation.Dispose();
+            }
+            _chapterFetchTasks.Remove(card);
+            _chapterFetchAttempted.Remove(card);
+            card.ResetChapters();
+        }
+    }
+
+    private static bool TitlesMatch(string chapterTitle, string? videoTitle)
+    {
+        static string Normalize(string? value) => new((value ?? string.Empty).Where(char.IsLetterOrDigit).Select(char.ToLowerInvariant).ToArray());
+        var chapter = Normalize(chapterTitle);
+        return chapter.Length > 0 && chapter == Normalize(videoTitle);
+    }
+
+    private async Task LoadAllChaptersForSearchAsync()
+    {
+        var pending = _allCards.Where(card => card.HasOnlineUrl && !card.HasChapterFetchCompleted).ToArray();
+        if (pending.Length == 0) return;
+        await Task.WhenAll(pending.Select(card => StartChapterFetch(card)));
+        Dispatcher.UIThread.Post(UpdateCards);
+    }
+
     private void UpdateVisibleChannels()
     {
         if (ChannelCards is null) return;
@@ -3864,6 +4099,9 @@ public partial class MainWindow : Window
 
 public sealed class MediaCard : System.ComponentModel.INotifyPropertyChanged, IDisposable
 {
+    private IReadOnlyList<VodChapter> _chapters = [];
+    private bool _isChapterLoading;
+    private bool _hasChapterFetchCompleted;
     private static readonly string[] WatchStatuses = ["\uBBF8\uC2DC\uCCAD", "\uC2DC\uCCAD\uC911", "\uC2DC\uCCAD\uC644\uB8CC"];
     private static readonly string[] WatchStatusColors = ["#D84040", "#D99B18", "#2E9B57"];
     private bool _showThumbnails = true;
@@ -3927,6 +4165,7 @@ public sealed class MediaCard : System.ComponentModel.INotifyPropertyChanged, ID
     public string Title => _title;
     public string PlatformLabel { get; }
     public string SourceTypeLabel => _sourceTypeLabel;
+    public bool IsChannelVod => string.Equals(_sourceTypeLabel, "VOD", StringComparison.OrdinalIgnoreCase);
     public string SourceLabel => _sourceLabel;
     public string AvailabilityLabel => _availabilityLabel;
     public string SourceValue => _onlineUrl ?? _localFilePath ?? "";
@@ -3935,6 +4174,12 @@ public sealed class MediaCard : System.ComponentModel.INotifyPropertyChanged, ID
     public bool NeedsOnlineUrl => !HasOnlineUrl;
     public string? LocalFilePath => _localFilePath;
     public string VodId => _vodId;
+    public void MarkAsChannelVod()
+    {
+        if (IsChannelVod) return;
+        _sourceTypeLabel = "VOD";
+        OnPropertyChanged(nameof(SourceTypeLabel));
+    }
     public double LastPositionSeconds => _lastPositionSeconds;
     public double? DurationSeconds => _durationSeconds;
     public bool HasKnownDuration => _durationSeconds is > 0;
@@ -3957,7 +4202,11 @@ public sealed class MediaCard : System.ComponentModel.INotifyPropertyChanged, ID
     public double PlaybackProgressRowHeight => 20;
     public double OnlineSourceRowHeight => 18;
     public double LocalSourceRowHeight => 18;
-    public IBrush PlaybackAccentBrush => new SolidColorBrush(Color.Parse(PlatformLabel == "SOOP" ? "#398FE0" : "#35B879"));
+    public string MediaAccentHex => IsYouTubeMediaUrl(_onlineUrl) ? "#FF0000" : PlatformLabel == "SOOP" ? "#55B8F2" : PlatformLabel is "CHZZK" or "치지직" ? "#35B879" : "#85899B";
+    private static bool IsYouTubeMediaUrl(string? value) => Uri.TryCreate(value, UriKind.Absolute, out var uri) &&
+        (uri.Host.Equals("youtube.com", StringComparison.OrdinalIgnoreCase) || uri.Host.EndsWith(".youtube.com", StringComparison.OrdinalIgnoreCase) || uri.Host.Equals("youtu.be", StringComparison.OrdinalIgnoreCase));
+    public IBrush SourceAccentBrush => new SolidColorBrush(Color.Parse(MediaAccentHex));
+    public IBrush PlaybackAccentBrush => SourceAccentBrush;
     public bool IsPositionSliderVisible => IsLastPositionVisible && _durationSeconds is > 0;
     public bool IsPositionSliderInteracting => _isPositionSliderInteracting;
     public string LastPositionHours { get => _lastPositionHours; set => SetLastPositionPart("hours", value); }
@@ -3965,6 +4214,34 @@ public sealed class MediaCard : System.ComponentModel.INotifyPropertyChanged, ID
     public string LastPositionRemainderSeconds { get => _lastPositionRemainderSeconds; set => SetLastPositionPart("seconds", value); }
     public bool IsLastPositionVisible => WatchStatusLabel == "시청중";
     public string Memo => _memo;
+    public IReadOnlyList<VodChapter> Chapters => _chapters;
+    public bool HasChapterFetchCompleted => _hasChapterFetchCompleted;
+    public string ChapterSearchText => string.Join(" ", _chapters.Select(chapter => chapter.Title));
+    public string ChapterOverlayText => _isChapterLoading ? "챕터 불러오는 중..." : _chapters.Count == 0 ? "챕터 정보 없음" : string.Join("\n", _chapters.Select(chapter => $"{chapter.StartLabel}–{chapter.EndLabel}  {chapter.Title}"));
+    public IBrush ChapterIconForeground => new SolidColorBrush(Color.Parse(_chapters.Count > 0 ? MediaAccentHex : "#9699A6"));
+    public bool IsChapterLoading { get => _isChapterLoading; set { _isChapterLoading = value; OnPropertyChanged(nameof(ChapterOverlayText)); } }
+    public void SetChapters(IEnumerable<VodChapter> chapters)
+    {
+        _chapters = chapters.ToArray();
+        _hasChapterFetchCompleted = true;
+        OnPropertyChanged(nameof(Chapters));
+        OnPropertyChanged(nameof(HasChapterFetchCompleted));
+        OnPropertyChanged(nameof(ChapterSearchText));
+        OnPropertyChanged(nameof(ChapterOverlayText));
+        OnPropertyChanged(nameof(ChapterIconForeground));
+    }
+
+    public void ResetChapters()
+    {
+        _chapters = [];
+        _hasChapterFetchCompleted = false;
+        IsChapterLoading = false;
+        OnPropertyChanged(nameof(Chapters));
+        OnPropertyChanged(nameof(HasChapterFetchCompleted));
+        OnPropertyChanged(nameof(ChapterSearchText));
+        OnPropertyChanged(nameof(ChapterOverlayText));
+        OnPropertyChanged(nameof(ChapterIconForeground));
+    }
     public string MemoDisplayLabel => string.IsNullOrWhiteSpace(_memo) ? "메모 추가" : _memo.Replace("\r", " ").Replace("\n", " ").Trim();
     public bool IsFavorite
     {
@@ -3983,7 +4260,7 @@ public sealed class MediaCard : System.ComponentModel.INotifyPropertyChanged, ID
     public string FavoriteGlyph => IsFavorite ? "★" : "☆";
     public IBrush FavoriteForeground => new SolidColorBrush(Color.Parse(IsFavorite ? "#F4C542" : "#9699A6"));
     public string MemoOverlayText => string.IsNullOrWhiteSpace(_memo) ? "메모하기" : _memo;
-    public IBrush MemoIconForeground => new SolidColorBrush(Color.Parse(string.IsNullOrWhiteSpace(_memo) ? "#85899B" : "#7156E8"));
+    public IBrush MemoIconForeground => SourceAccentBrush;
     public void SetMemo(string memo)
     {
         var normalized = memo.Trim();
@@ -4067,6 +4344,11 @@ public sealed class MediaCard : System.ComponentModel.INotifyPropertyChanged, ID
         OnPropertyChanged(nameof(SourceTypeLabel));
         OnPropertyChanged(nameof(SourceLabel));
         OnPropertyChanged(nameof(AvailabilityLabel));
+        OnPropertyChanged(nameof(MediaAccentHex));
+        OnPropertyChanged(nameof(SourceAccentBrush));
+        OnPropertyChanged(nameof(PlaybackAccentBrush));
+        OnPropertyChanged(nameof(ChapterIconForeground));
+        OnPropertyChanged(nameof(MemoIconForeground));
     }
 
     private void RefreshSourceLabels()
@@ -4279,6 +4561,12 @@ public sealed class MediaCard : System.ComponentModel.INotifyPropertyChanged, ID
     public event System.ComponentModel.PropertyChangedEventHandler? PropertyChanged;
 }
 
+public sealed record VodChapter(string Title, double StartSeconds, double EndSeconds)
+{
+    public string StartLabel => TimeSpan.FromSeconds(StartSeconds).ToString(StartSeconds >= 3600 ? @"h\:mm\:ss" : @"m\:ss");
+    public string EndLabel => !double.IsFinite(EndSeconds) || EndSeconds > TimeSpan.MaxValue.TotalSeconds ? "끝" : TimeSpan.FromSeconds(Math.Max(0, EndSeconds)).ToString(EndSeconds >= 3600 ? @"h\:mm\:ss" : @"m\:ss");
+}
+
 public sealed class ChannelEntry : System.ComponentModel.INotifyPropertyChanged, IDisposable
 {
     private bool _isLive;
@@ -4323,6 +4611,8 @@ public sealed class ChannelEntry : System.ComponentModel.INotifyPropertyChanged,
         }
     }
     public string ChannelUrl { get; }
+    public HashSet<string> DeletedVodIds { get; } = new(StringComparer.OrdinalIgnoreCase);
+    public HashSet<string> RemovedChannelVodIds { get; } = new(StringComparer.OrdinalIgnoreCase);
     public string? ProfileImageUrl { get; set; }
     public string? ProfileImagePath { get; set; }
     public string Initial => string.IsNullOrWhiteSpace(DisplayName) ? "?" : DisplayName[..1];

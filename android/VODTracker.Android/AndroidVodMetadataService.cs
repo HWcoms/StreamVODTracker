@@ -8,7 +8,72 @@ internal static class AndroidVodMetadataService
 {
     private static readonly HttpClient ChzzkClient = new() { Timeout = TimeSpan.FromSeconds(15) };
     private static readonly HttpClient SoopClient = CreateSoopClient();
+    private static readonly SemaphoreSlim ChapterLoadLimiter = new(3);
     private const string UserAgent = "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36";
+
+    public static async Task<string> GetChaptersTextAsync(string platform, string? vodUrl, string? videoTitle = null, CancellationToken cancellationToken = default)
+    {
+        await ChapterLoadLimiter.WaitAsync(cancellationToken);
+        try { return await GetChaptersTextCoreAsync(platform, vodUrl, videoTitle, cancellationToken); }
+        finally { ChapterLoadLimiter.Release(); }
+    }
+
+    private static async Task<string> GetChaptersTextCoreAsync(string platform, string? vodUrl, string? videoTitle, CancellationToken cancellationToken)
+    {
+        if (!Uri.TryCreate(vodUrl, UriKind.Absolute, out var uri)) return "챕터 정보가 없습니다.";
+        try
+        {
+            string html;
+            if (LibraryTransfer.NormalizePlatform(platform) == "SOOP")
+            {
+                var segments = uri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+                var id = segments.LastOrDefault(segment => long.TryParse(segment, out _));
+                if (id is null) return "챕터 정보가 없습니다.";
+                var api = $"https://stbbs.sooplive.com/api/chapter/Controllers/ChapterListController.php?nTitleNo={Uri.EscapeDataString(id)}&szFileType=REVIEW";
+                using var response = await SoopClient.GetAsync(api, cancellationToken);
+                if (!response.IsSuccessStatusCode) return "챕터 정보를 불러오지 못했습니다.";
+                using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken));
+                if (!json.RootElement.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Array) return "챕터 정보가 없습니다.";
+                var starts = data.EnumerateArray().Select(item => (
+                        Seconds: item.TryGetProperty("time_sec", out var time) && time.TryGetDouble(out var seconds) ? seconds : -1,
+                        Title: item.TryGetProperty("title", out var title) ? title.GetString()?.Trim() ?? string.Empty : string.Empty))
+                    .Where(item => item.Seconds >= 0 && item.Title.Length > 0).OrderBy(item => item.Seconds).ToArray();
+                if (starts.Length == 0) return "챕터 정보가 없습니다.";
+                if (starts.Length == 1 && TitlesMatch(starts[0].Title, videoTitle)) return "챕터 정보가 없습니다.";
+                var duration = await GetDurationSecondsAsync(platform, vodUrl, cancellationToken) ?? starts[^1].Seconds;
+                return string.Join("\n", starts.Select((item, index) =>
+                    $"{TimeSpan.FromSeconds(item.Seconds):hh\\:mm\\:ss}–{TimeSpan.FromSeconds(index + 1 < starts.Length ? starts[index + 1].Seconds : duration):hh\\:mm\\:ss}  {item.Title}"));
+            }
+            else
+            {
+                using var request = new HttpRequestMessage(HttpMethod.Get, uri);
+                request.Headers.UserAgent.ParseAdd(UserAgent);
+                using var response = await ChzzkClient.SendAsync(request, cancellationToken);
+                html = await response.Content.ReadAsStringAsync(cancellationToken);
+                if (IsYouTubeUrl(vodUrl))
+                {
+                    var duration = await GetDurationSecondsAsync(platform, vodUrl, cancellationToken);
+                    var chapters = YouTubeChapterParser.Parse(html, duration);
+                    return chapters.Count == 0 ? "챕터 정보가 없습니다." : string.Join("\n", chapters.Select(chapter =>
+                        $"{FormatChapterTime(chapter.StartSeconds)}–{FormatChapterTime(chapter.EndSeconds)}  {chapter.Title}"));
+                }
+            }
+            var result = System.Text.RegularExpressions.Regex.Matches(html, "(?<start>\\d{1,2}:\\d{2}(?::\\d{2})?)\\s+[-–~]?\\s*(?<title>[^\\r\\n<>]+)")
+                .Select(match => $"{match.Groups["start"].Value}  {match.Groups["title"].Value.Trim()}").Distinct().ToArray();
+            return result.Length == 0 ? "챕터 정보가 없습니다." : string.Join("\n", result);
+        }
+        catch (HttpRequestException) { return "챕터 정보를 불러오지 못했습니다."; }
+        catch (OperationCanceledException) { return "챕터 정보를 불러오지 못했습니다."; }
+        catch (JsonException) { return "챕터 정보를 불러오지 못했습니다."; }
+    }
+
+    private static bool TitlesMatch(string chapterTitle, string? videoTitle)
+    {
+        if (string.IsNullOrWhiteSpace(videoTitle)) return false;
+        static string Normalize(string value) => new(value.Trim().ToLowerInvariant().Where(char.IsLetterOrDigit).ToArray());
+        var chapter = Normalize(chapterTitle);
+        return chapter.Length > 0 && chapter == Normalize(videoTitle);
+    }
 
     public static Task<double?> GetDurationSecondsAsync(string platform, string? vodUrl, CancellationToken cancellationToken = default) =>
         IsYouTubeUrl(vodUrl)
@@ -96,6 +161,13 @@ internal static class AndroidVodMetadataService
         }
 
         return null;
+    }
+
+    private static string FormatChapterTime(double seconds)
+    {
+        if (!double.IsFinite(seconds) || seconds <= 0) return "00:00";
+        var span = TimeSpan.FromSeconds(seconds);
+        return span.TotalHours >= 1 ? $"{(int)span.TotalHours}:{span.Minutes:00}:{span.Seconds:00}" : $"{span.Minutes}:{span.Seconds:00}";
     }
 
     private static HttpClient CreateSoopClient()

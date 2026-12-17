@@ -31,7 +31,7 @@ internal sealed class AndroidDriveSyncClient
         var payload = DriveLibraryCodec.Deserialize(await ReadBodyAsync(response, "Google Drive 동기화 파일을 다운로드하지 못했습니다.", cancellationToken));
         return payload.Channels.Select(channel => new SavedChannelData(
             channel.Channel with { ProfileImageUrl = null, ProfileImagePath = null },
-            channel.Media.Select(media => media with { ThumbnailUrl = null, ThumbnailPath = null }).ToArray())).ToArray();
+            channel.Media.Select(media => media with { ThumbnailUrl = null, ThumbnailPath = null }).ToArray(), channel.DeletedVodIds ?? [], channel.RemovedChannelVodIds ?? [])).ToArray();
     }
 
     public async Task<bool> HasRemoteChangesAsync(string accessToken, CancellationToken cancellationToken = default)
@@ -46,7 +46,7 @@ internal sealed class AndroidDriveSyncClient
     {
         var channels = library.Select(channel => new DriveChannelPayload(
             channel.Channel with { ProfileImageUrl = null, ProfileImagePath = null },
-            channel.Media.Select(media => media with { ThumbnailUrl = null, ThumbnailPath = null }).ToArray())).ToArray();
+            channel.Media.Select(media => media with { ThumbnailUrl = null, ThumbnailPath = null }).ToArray(), channel.DeletedVodIds ?? [], channel.RemovedChannelVodIds ?? [])).ToArray();
         var bytes = DriveLibraryCodec.Serialize(new DriveLibraryPayload(1, DateTimeOffset.UtcNow, channels));
         var fileId = await FindOrMigrateSyncFileAsync(accessToken, cancellationToken);
         if (fileId is null)

@@ -120,6 +120,8 @@ internal sealed class LocalCsvDatabase : IVodRepository
                 var mediaStart = hasProfile ? 8 : 6;
                 SavedChannel? channel = null;
                 var media = new List<SavedMedia>();
+                var deletedVodIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var removedChannelVodIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (var row in rows.Skip(1))
                 {
                     var expectedColumns = hasProfileColumns ? Header.Length : hasPreviousFavoriteColumns ? PreviousHeaderWithFavorite.Length : hasPreviousCurrentProfileColumns ? PreviousCurrentProfileHeader.Length : hasPreviousProfileColumns ? PreviousHeaderWithDuration.Length : hasPreviousCurrentColumns ? PreviousCurrentHeader.Length : hasExtendedColumns ? PreviousExtendedHeader.Length : hasPreviousColumns ? PreviousHeader.Length : isProfileLegacy ? ProfileLegacyHeader.Length : LegacyHeader.Length;
@@ -136,6 +138,14 @@ internal sealed class LocalCsvDatabase : IVodRepository
                         channel = new SavedChannel(platform, channelId, row[nameIndex], row[descriptionIndex], row[urlIndex],
                             profileIndex < 0 ? null : NullIfEmpty(row[profileIndex]),
                             profileIndex < 0 ? null : NullIfEmpty(row[profileIndex + 1]));
+                    }
+                    else if (row[0] == "DeletedVod" && row.Count > 8 && !string.IsNullOrWhiteSpace(row[8]))
+                    {
+                        deletedVodIds.Add(row[8]);
+                    }
+                    else if (row[0] == "RemovedChannelVod" && row.Count > 8 && !string.IsNullOrWhiteSpace(row[8]))
+                    {
+                        removedChannelVodIds.Add(row[8]);
                     }
                     else if (row[0] == "Media")
                     {
@@ -178,7 +188,7 @@ internal sealed class LocalCsvDatabase : IVodRepository
                 }
                 if (channel is not null)
                 {
-                    result.Add(new SavedChannelData(channel, media));
+                    result.Add(new SavedChannelData(channel, media, deletedVodIds.ToArray(), removedChannelVodIds.ToArray()));
                     _loadedCsvPaths[GetChannelKey(channel.Platform, channel.ChannelId)] = path;
                 }
             }
@@ -209,6 +219,10 @@ internal sealed class LocalCsvDatabase : IVodRepository
                         card.WatchStatusLabel, card.LastPositionSeconds.ToString(CultureInfo.InvariantCulture), card.Memo,
                         card.UpdatedAt.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture), card.ThumbnailUrl ?? "", card.ThumbnailPath ?? "", card.IsFavorite ? "true" : "false"]);
                 }
+                foreach (var vodId in channel.DeletedVodIds.OrderBy(id => id, StringComparer.OrdinalIgnoreCase))
+                    WriteRow(writer, ["DeletedVod", "", "", "", "", "", "", "", vodId, .. EmptyFields(12)]);
+                foreach (var vodId in channel.RemovedChannelVodIds.OrderBy(id => id, StringComparer.OrdinalIgnoreCase))
+                    WriteRow(writer, ["RemovedChannelVod", "", "", "", "", "", "", "", vodId, .. EmptyFields(12)]);
             }
             File.Move(temporaryPath, path, true);
             var key = GetChannelKey(channel.Platform, channel.ChannelId);
@@ -308,9 +322,10 @@ internal sealed class LocalCsvDatabase : IVodRepository
     }
 
     private static string GetPersistedSourceType(MediaCard card) =>
-        !string.IsNullOrWhiteSpace(card.OnlineUrl) ? "URL" : "파일";
+        card.IsChannelVod ? "VOD" : !string.IsNullOrWhiteSpace(card.OnlineUrl) ? "URL" : "파일";
 
     private static string NormalizeSourceType(string sourceType, string? url, string? filePath) =>
+        sourceType == "VOD" ? "VOD" :
         !string.IsNullOrWhiteSpace(url) || sourceType is "VOD" or "URL" or "링크" or "링크+파일" ? "URL" :
         !string.IsNullOrWhiteSpace(filePath) || sourceType is "파일" or "PC 파일" ? "파일" : sourceType;
 

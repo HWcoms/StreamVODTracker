@@ -33,7 +33,7 @@ internal sealed class AndroidLibraryStore
             if (_cachedChannels is not null) return _cachedChannels;
             if (!File.Exists(_path)) return [];
             var payload = DriveLibraryCodec.Deserialize(File.ReadAllText(_path, Encoding.UTF8));
-            return _cachedChannels = payload.Channels.Select(channel => new SavedChannelData(channel.Channel, channel.Media)).ToArray();
+            return _cachedChannels = payload.Channels.Select(channel => new SavedChannelData(channel.Channel, channel.Media, channel.DeletedVodIds ?? [], channel.RemovedChannelVodIds ?? [])).ToArray();
         }
     }
 
@@ -64,6 +64,7 @@ internal sealed class AndroidLibraryStore
                     throw new InvalidDataException($"{row.Platform}/{row.ChannelId}의 채널 주소가 기존 데이터와 일치하지 않습니다.");
                 }
 
+                if ((channelData.DeletedVodIds ?? []).Concat(channelData.RemovedChannelVodIds ?? []).Contains(row.VodId, StringComparer.OrdinalIgnoreCase)) continue;
                 var media = channelData.Media.ToList();
                 var existingIndex = media.FindIndex(item => item.VodId.Equals(row.VodId, StringComparison.OrdinalIgnoreCase));
                 if (existingIndex >= 0)
@@ -271,7 +272,7 @@ internal sealed class AndroidLibraryStore
     private void Save(IEnumerable<SavedChannelData> channels)
     {
         var payload = new DriveLibraryPayload(1, DateTimeOffset.UtcNow,
-            channels.Select(item => new DriveChannelPayload(item.Channel, item.Media)).ToArray());
+            channels.Select(item => new DriveChannelPayload(item.Channel, item.Media, item.DeletedVodIds ?? [], item.RemovedChannelVodIds ?? [])).ToArray());
         var bytes = DriveLibraryCodec.Serialize(payload);
         var temporaryPath = _path + ".tmp";
         File.WriteAllBytes(temporaryPath, bytes);

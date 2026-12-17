@@ -28,8 +28,10 @@ public sealed record SavedMedia(
     DateTimeOffset? UpdatedAt = null,
     bool Favorite = false);
 
-public sealed record SavedChannelData(SavedChannel Channel, IReadOnlyList<SavedMedia> Media);
+public sealed record SavedChannelData(SavedChannel Channel, IReadOnlyList<SavedMedia> Media, IReadOnlyList<string>? DeletedVodIds = null,
+    IReadOnlyList<string>? RemovedChannelVodIds = null);
 
-public sealed record DriveChannelPayload(SavedChannel Channel, IReadOnlyList<SavedMedia> Media);
+public sealed record DriveChannelPayload(SavedChannel Channel, IReadOnlyList<SavedMedia> Media, IReadOnlyList<string>? DeletedVodIds = null,
+    IReadOnlyList<string>? RemovedChannelVodIds = null);
 
 public sealed record DriveLibraryPayload(int Version, DateTimeOffset UpdatedAt, IReadOnlyList<DriveChannelPayload> Channels);
