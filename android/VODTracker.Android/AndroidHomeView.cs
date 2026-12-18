@@ -710,6 +710,7 @@ internal sealed class AndroidHomeView : UserControl
             BorderThickness = new Thickness(1),
             CornerRadius = new CornerRadius(9)
         };
+        var appliedSearchQuery = string.Empty;
         var statusFilter = new ComboBox
         {
             MinHeight = 40,
@@ -786,7 +787,7 @@ internal sealed class AndroidHomeView : UserControl
         {
             ReleaseMediaThumbnailVisuals();
             mediaList.Children.Clear();
-            var query = search.Text?.Trim() ?? string.Empty;
+            var query = appliedSearchQuery;
             var selectedStatusIndex = statusFilter.SelectedIndex;
             var selectedStatus = statusFilter.SelectedItem as string ?? string.Empty;
             var currentChannelData = _libraryStore.LoadAll().FirstOrDefault(item => ChannelKey(item.Channel) == ChannelKey(data.Channel)) ?? data;
@@ -845,12 +846,25 @@ internal sealed class AndroidHomeView : UserControl
             _loadMoreMediaCards = displayedCount < mediaItems.Length ? AppendNextBatch : null;
             AppendNextBatch();
         }
-        search.TextChanged += (_, _) =>
+        void ApplyMediaSearch()
         {
+            appliedSearchQuery = search.Text?.Trim() ?? string.Empty;
             _loadMoreMediaCards = null;
             RefreshMediaList();
-            if (!string.IsNullOrWhiteSpace(search.Text)) _ = LoadAllChaptersForSearchAsync(data, RefreshMediaList);
+            if (!string.IsNullOrWhiteSpace(appliedSearchQuery)) _ = LoadAllChaptersForSearchAsync(data, RefreshMediaList);
+        }
+        search.KeyDown += (_, e) =>
+        {
+            if (e.Key != Avalonia.Input.Key.Enter) return;
+            ApplyMediaSearch();
+            e.Handled = true;
         };
+        var searchButton = MakeButton("검색", ApplyMediaSearch, primary: true);
+        searchButton.MinHeight = 42;
+        searchButton.HorizontalContentAlignment = HorizontalAlignment.Center;
+        searchButton.VerticalContentAlignment = VerticalAlignment.Center;
+        var searchRow = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), ColumnSpacing = 6, Children = { search, searchButton } };
+        Grid.SetColumn(searchButton, 1);
         statusFilter.SelectionChanged += (_, _) => { _loadMoreMediaCards = null; RefreshMediaList(); };
         sortOrder.SelectionChanged += (_, _) => { _loadMoreMediaCards = null; RefreshMediaList(); };
         content.Children.Add(mediaList);
@@ -862,7 +876,7 @@ internal sealed class AndroidHomeView : UserControl
         {
             Spacing = 6,
             Margin = new Thickness(12, 8, 12, 0),
-            Children = { search, filters }
+            Children = { searchRow, filters }
         };
         content.MinWidth = 0;
         content.HorizontalAlignment = HorizontalAlignment.Stretch;

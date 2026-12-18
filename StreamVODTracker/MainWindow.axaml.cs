@@ -79,6 +79,7 @@ public partial class MainWindow : Window
     private bool _isAllLibraryView;
     private bool _isShowAllChannels;
     private bool _isLoadingMoreAtScrollEnd;
+    private string _appliedSearchQuery = string.Empty;
 
     public MainWindow()
     {
@@ -3762,10 +3763,25 @@ public partial class MainWindow : Window
     ];
     private void SearchBox_TextChanged(object? sender, TextChangedEventArgs e)
     {
-        UpdateCards();
-        if (_isLoadingSettings) return;
         _chapterSearchTimer.Stop();
-        if (!string.IsNullOrWhiteSpace(SearchBox.Text)) _chapterSearchTimer.Start();
+        _searchDurationRefreshTimer.Stop();
+    }
+
+    private void SearchButton_Click(object? sender, RoutedEventArgs e) => ApplySearch();
+
+    private void SearchBox_KeyDown(object? sender, KeyEventArgs e)
+    {
+        if (e.Key != Key.Enter) return;
+        ApplySearch();
+        e.Handled = true;
+    }
+
+    private void ApplySearch()
+    {
+        _appliedSearchQuery = SearchBox?.Text?.Trim() ?? string.Empty;
+        _chapterSearchTimer.Stop();
+        if (!_isLoadingSettings && !string.IsNullOrWhiteSpace(_appliedSearchQuery)) _chapterSearchTimer.Start();
+        UpdateCards();
         _searchDurationRefreshTimer.Stop();
         _searchDurationRefreshTimer.Start();
     }
@@ -3906,7 +3922,7 @@ public partial class MainWindow : Window
         UpdateVisibleChannels();
 
         var selectedPlatform = GetSelectedPlatform();
-        var query = SearchBox?.Text?.Trim();
+        var query = _appliedSearchQuery;
         var normalizedDateQuery = query?.Replace('/', '-').Replace('.', '-');
         var digitDateQuery = query is null ? "" : new string(query.Where(char.IsDigit).ToArray());
         var statusFilter = StatusFilter?.SelectedIndex ?? 0;
